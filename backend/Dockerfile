@@ -33,7 +33,7 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd -r -g 1000 stockscanner && \
-    useradd -r -u 1000 -g stockscanner stockscanner
+    useradd -r -u 1000 -g uucp stockscanner
 
 ENV HOME=/app/data
 ENV XDG_CACHE_HOME=/app/data/.cache
@@ -41,11 +41,11 @@ ENV PATH=/opt/venv/bin:$PATH
 ENV MARKET_CALENDAR_DATA_ROOT=/opt/stockscanner/market-calendars
 
 COPY --from=builder /opt/venv /opt/venv
-COPY --chown=stockscanner:stockscanner backend/data/market_calendars/ /opt/stockscanner/market-calendars/
-COPY --chown=stockscanner:stockscanner backend/ .
+COPY --chown=stockscanner:uucp backend/data/market_calendars/ /opt/stockscanner/market-calendars/
+COPY --chown=stockscanner:uucp backend/ .
 
 RUN mkdir -p /app/data/.cache && \
-    chown -R stockscanner:stockscanner /app/data
+    chown -R stockscanner:uucp /app/data
 
 USER stockscanner
 
