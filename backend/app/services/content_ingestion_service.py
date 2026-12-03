@@ -14,6 +14,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 from abc import ABC, abstractmethod
 
+import os
+import json
+from pathlib import Path
+
 import feedparser
 import requests
 from sqlalchemy.orm import Session
@@ -297,6 +301,89 @@ class RedditFetcher(BaseContentFetcher):
         return items
 
 
+class RedditLocalFetcher(BaseContentFetcher):
+    """Fetches content from local Reddit hot files"""
+
+    def fetch(self, source: ContentSource, since: Optional[datetime] = None) -> list[dict]:
+        """Fetch posts from subreddit"""
+        items = []
+        # Extract subreddit from URL
+        # Format: reddit.com/r/wallstreetbets or just /r/wallstreetbets
+        parts = source.url.replace("https://", "").replace("http://", "").split("/")
+        subreddit = None
+        for i, part in enumerate(parts):
+            if part == "r" and i + 1 < len(parts):
+                subreddit = parts[i + 1]
+                break
+
+        if not subreddit:
+            raise SourceFetchError(f"Could not extract subreddit from URL: {source.url}")
+
+        # The newest listing is chronological, so the watermark filter below keeps
+        # what it should; the hot listing's posts were mostly older than any recent
+        # poll and filtered out. Its limit: only the newest 100 posts are seen, so
+        # a busy subreddit needs a short interval, and edits further back are missed.
+        response = requests.get(
+            f"https://www.reddit.com/r/{subreddit}/new.json",
+            headers={"User-Agent": _USER_AGENT},
+            params={"limit": 100},
+            timeout=_REQUEST_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        try:
+            # Extract subreddit from URL
+            # Format: reddit.com/r/wallstreetbets or just /r/wallstreetbets
+            parts = source.url.replace("https://", "").replace("http://", "").split("/")
+            subreddit = None
+            for i, part in enumerate(parts):
+                if part == "r" and i + 1 < len(parts):
+                    subreddit = parts[i + 1]
+                    break
+
+            if not subreddit:
+                logger.error(f"Could not extract subreddit from URL: {source.url}")
+                return items
+
+            # Register subreddit if not yet
+            reddit_home = os.getenv("REDDIT_DATA_HOME", "/app/data/.cache/reddit")
+            subreddits_file_path = Path(f"{reddit_home}/.subreddits")
+            subreddits_file_path.parent.mkdir(parents=True, exist_ok=True)
+            subreddits_file_path.touch(exist_ok=True)
+            with open(subreddits_file_path, "r", encoding="utf-8") as file:
+                subreddits = [line.strip() for line in file if line.strip()]
+            if subreddit not in subreddits:
+                with open(subreddits_file_path, "w", encoding="utf-8") as file:
+                    for line in subreddits:
+                        file.write(f"{line}\n")
+                    file.write(subreddit)
+                logger.info(f"Appended {subreddit} to {subreddits_file_path}")
+
+            # Load from local
+            hot_file_path = f"{reddit_home}/{subreddit}.json"
+            logger.info(f"Loading reddit posts from {hot_file_path}")
+            with open(hot_file_path, "r", encoding="utf-8") as file:
+                data = json.load(file)
+
+            external_id = self.generate_external_id("reddit", post_data.get("id", ""))
+
+            # Combine title and selftext for content
+            content = post_data.get("title", "")
+            if post_data.get("selftext"):
+                content += "\n\n" + post_data.get("selftext", "")
+
+            items.append({
+                "external_id": external_id,
+                "title": post_data.get("title", ""),
+                "content": content,
+                "url": f"https://reddit.com{post_data.get('permalink', '')}",
+                "author": post_data.get("author", ""),
+                "published_at": published_at,
+            })
+
+        logger.info(f"Fetched {len(items)} posts from r/{subreddit}")
+        return items
+
+
 class ContentIngestionService:
     """Main service for ingesting content from all sources"""
 
@@ -307,7 +394,7 @@ class ContentIngestionService:
             "rss": RSSFetcher(),
             "twitter": TwitterFetcher(),
             "news": NewsFetcher(),
-            "reddit": RedditFetcher(),
+            "reddit": RedditLocalFetcher(),
         }
 
     def get_fetcher(self, source_type: str) -> BaseContentFetcher:
