@@ -86,6 +86,7 @@ x-worker-common: &worker-common
   environment:
     <<: *celery-env
     HOME: /app/data
+    REDDIT_DATA_HOME: /app/data/.cache/reddit
   volumes:
     - ./data:/app/data
   depends_on:
@@ -176,7 +177,7 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/readyz"]
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8000/readyz"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -437,6 +438,48 @@ services:
       retries: 5
       start_period: 15s
     restart: unless-stopped
+
+  selenium-chrome:
+    image: selenium/standalone-chrome:latest
+    ports:
+      - "4444:4444"  # For local host debugging access
+      - "7900:7900"  # For the live visual noVNC stream
+    shm_size: "2g"   # Crucial shared memory pool allocation
+    restart: unless-stopped
+    environment:
+      TZ: ${CELERY_TIMEZONE:-America/New_York}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4444/wd/hub/status"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  reddit-downloader:
+    build:
+      context: .
+      dockerfile: reddit/Dockerfile
+    depends_on:
+      selenium-chrome: # Delays runner start until network node registers
+        condition: service_healthy
+    restart: unless-stopped
+    environment:
+      HOME: /app/data
+      TZ: ${CELERY_TIMEZONE:-America/New_York}
+      SELENIUM_URL: http://selenium-chrome:4444/wd/hub
+      HOT_LIMIT: 50
+      REDDIT_DATA_HOME: /app/data/.cache/reddit
+    volumes:
+      - ./data:/app/data
+    command: >
+      sh -c "
+      while true; do
+        echo \"--- Starting Scheduled Download: \$$(date) ---\"
+        python download.py
+        echo \"--- Download completed. Waiting 20 mins... ---\"
+        sleep 1200
+      done
+      "
 
 volumes:
   redis_data:
