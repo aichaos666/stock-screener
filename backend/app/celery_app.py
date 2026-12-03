@@ -527,7 +527,7 @@ def _build_cache_warmup_beat_schedule(enabled_markets: list[str]) -> dict:
         beat_schedule[f'weekly-full-refresh-{_m_lower}'] = {
             'task': 'app.tasks.cache_tasks.weekly_full_refresh',
             'schedule': crontab(
-                hour=settings.cache_weekly_hour,
+                hour=13, #settings.cache_weekly_hour, 1PM
                 minute=0,
                 day_of_week=settings.cache_weekly_day,
             ),
@@ -539,7 +539,7 @@ def _build_cache_warmup_beat_schedule(enabled_markets: list[str]) -> dict:
         beat_schedule[f'weekly-fundamental-refresh-{_m_lower}'] = {
             'task': 'app.tasks.fundamentals_tasks.refresh_all_fundamentals',
             'schedule': crontab(
-                hour=settings.fundamental_refresh_hour,
+                hour=12, #settings.fundamental_refresh_hour, 12PM
                 minute=0,
                 day_of_week=settings.fundamental_refresh_day,
             ),
@@ -554,7 +554,7 @@ def _build_cache_warmup_beat_schedule(enabled_markets: list[str]) -> dict:
                 if _market == 'US'
                 else 'app.tasks.universe_tasks.refresh_official_market_universe'
             ),
-            'schedule': crontab(hour=3, minute=0, day_of_week=0),
+            'schedule': crontab(hour=15, minute=0, day_of_week=0), #3PM
             'options': {'queue': _qname},
             'kwargs': {'market': _market},
         }
@@ -680,7 +680,7 @@ def _build_cache_warmup_beat_schedule(enabled_markets: list[str]) -> dict:
         'weekly-orphaned-scan-cleanup': {
             'task': 'app.tasks.cache_tasks.cleanup_orphaned_scans',
             'schedule': crontab(
-                hour=1,  # 1:45 AM ET
+                hour=12,  # 12:45 PM ET
                 minute=45,
                 day_of_week=0  # Sunday
             ),
@@ -691,7 +691,7 @@ def _build_cache_warmup_beat_schedule(enabled_markets: list[str]) -> dict:
         # weekly refreshes use freshly-computed budget splits.
         'weekly-rate-budget-weights-refresh': {
             'task': 'app.tasks.cache_tasks.refresh_universe_weights',
-            'schedule': crontab(hour=0, minute=30, day_of_week=0),
+            'schedule': crontab(hour=12, minute=0, day_of_week=0), #12PM
         },
 
         # Weekly market-independent cleanup (#615): orphaned price-cache keys
@@ -710,7 +710,7 @@ def _build_cache_warmup_beat_schedule(enabled_markets: list[str]) -> dict:
         'monthly-price-data-cleanup': {
             'task': 'app.tasks.cache_tasks.cleanup_old_price_data',
             'schedule': crontab(
-                hour=1,  # 1 AM ET
+                hour=13,  # 1 PM ET
                 minute=0,
                 day_of_month=1  # 1st of month
             ),
