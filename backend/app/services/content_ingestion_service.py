@@ -319,33 +319,9 @@ class RedditLocalFetcher(BaseContentFetcher):
         if not subreddit:
             raise SourceFetchError(f"Could not extract subreddit from URL: {source.url}")
 
-        # The newest listing is chronological, so the watermark filter below keeps
-        # what it should; the hot listing's posts were mostly older than any recent
-        # poll and filtered out. Its limit: only the newest 100 posts are seen, so
-        # a busy subreddit needs a short interval, and edits further back are missed.
-        response = requests.get(
-            f"https://www.reddit.com/r/{subreddit}/new.json",
-            headers={"User-Agent": _USER_AGENT},
-            params={"limit": 100},
-            timeout=_REQUEST_TIMEOUT_SECONDS,
-        )
-        response.raise_for_status()
+        reddit_home = os.getenv("REDDIT_DATA_HOME", "/app/data/.cache/reddit")
         try:
-            # Extract subreddit from URL
-            # Format: reddit.com/r/wallstreetbets or just /r/wallstreetbets
-            parts = source.url.replace("https://", "").replace("http://", "").split("/")
-            subreddit = None
-            for i, part in enumerate(parts):
-                if part == "r" and i + 1 < len(parts):
-                    subreddit = parts[i + 1]
-                    break
-
-            if not subreddit:
-                logger.error(f"Could not extract subreddit from URL: {source.url}")
-                return items
-
             # Register subreddit if not yet
-            reddit_home = os.getenv("REDDIT_DATA_HOME", "/app/data/.cache/reddit")
             subreddits_file_path = Path(f"{reddit_home}/.subreddits")
             subreddits_file_path.parent.mkdir(parents=True, exist_ok=True)
             subreddits_file_path.touch(exist_ok=True)
@@ -357,12 +333,34 @@ class RedditLocalFetcher(BaseContentFetcher):
                         file.write(f"{line}\n")
                     file.write(subreddit)
                 logger.info(f"Appended {subreddit} to {subreddits_file_path}")
+        except Error as exc:
+            raise SourceFetchError(f"Fail to register subreddit r/{subreddit}") from exc
 
+        try:    
             # Load from local
             hot_file_path = f"{reddit_home}/{subreddit}.json"
             logger.info(f"Loading reddit posts from {hot_file_path}")
             with open(hot_file_path, "r", encoding="utf-8") as file:
                 data = json.load(file)
+        except Error as exc:
+            raise SourceFetchError(f"Cannot load json file from local for subreddit r/{subreddit}") from exc
+
+        for post in data.get("data", {}).get("children", []):
+            post_data = post.get("data", {})
+
+            # Convert Unix timestamp
+            created_utc = post_data.get("created_utc", 0)
+            published_at = _coerce_utc_datetime(datetime.utcfromtimestamp(created_utc))
+
+            # An edited post keeps created_utc; "edited" is its edit time
+            # (False if never edited), so edits still reach admission (#501).
+            edited = post_data.get("edited")
+            last_changed = published_at
+            if edited and not isinstance(edited, bool):
+                last_changed = max(published_at, datetime.fromtimestamp(edited, tz=timezone.utc))
+            since_bound = _coerce_utc_datetime(since)
+            if since_bound and last_changed < since_bound:
+                continue
 
             external_id = self.generate_external_id("reddit", post_data.get("id", ""))
 
