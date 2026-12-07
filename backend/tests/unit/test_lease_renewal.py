@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import threading
 import time
 from types import SimpleNamespace
@@ -116,7 +117,7 @@ def test_market_workload_retries_instead_of_running_when_lease_lost_on_entry(
     mock_get_coordination.return_value = coordination
     retries = []
 
-    def _retry(*, exc=None, countdown=None, max_retries=None):
+    def _retry(*, exc=None, countdown=None, max_retries=None, **_extra):
         retries.append(str(exc))
         raise Retry(message=str(exc))
 
@@ -153,7 +154,7 @@ def test_data_fetch_retries_instead_of_running_when_lease_lost_on_entry(
     mock_get_coordination.return_value = coordination
     retries = []
 
-    def _retry(*, exc=None, countdown=None, max_retries=None):
+    def _retry(*, exc=None, countdown=None, max_retries=None, **_extra):
         retries.append(str(exc))
         raise Retry(message=str(exc))
 
@@ -188,6 +189,56 @@ def test_renewal_errors_while_running_are_retried_on_the_next_beat():
 
     with keep_leases_alive([("flaky", renew)], interval_seconds=0.01):
         assert renewed_after_error.wait(2.0)
+
+
+def test_renewal_errors_shorter_than_the_ttl_keep_the_lease():
+    # Errors alternate with confirmations for several TTLs. Each confirmation
+    # restarts the TTL, so no error outlasts it and the lease stays held.
+    outcomes = itertools.cycle([True, ConnectionError("redis blip")])
+    calls = []
+
+    def renew():
+        outcome = next(outcomes)
+        calls.append(outcome)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    with keep_leases_alive(
+        [("flaky", renew)], interval_seconds=0.01, ttl_seconds=0.2
+    ) as lease_lost:
+        time.sleep(0.5)
+        assert not lease_lost.is_set()
+        assert len(calls) >= 10
+
+
+def test_renewal_errors_outlasting_the_ttl_signal_the_lease_lost():
+    # Redis stays unreachable past one TTL: the key has expired by then and
+    # another worker may hold it, so the task must be told.
+    renew = MagicMock(side_effect=[True] + [ConnectionError("redis down")] * 10_000)
+
+    with keep_leases_alive(
+        [("market_workload:us", renew)], interval_seconds=0.01, ttl_seconds=0.1
+    ) as lease_lost:
+        assert lease_lost.wait(2.0)
+        calls_at_loss = renew.call_count
+        time.sleep(0.05)
+        # The lost lease is no longer renewed.
+        assert renew.call_count == calls_at_loss
+
+
+def test_renewal_wakes_at_ttl_expiry_instead_of_overshooting_by_another_interval():
+    # With a production-like interval (ttl/2 or longer), a failed beat just
+    # before TTL expiry must not sleep another full interval past expiry.
+    renew = MagicMock(side_effect=[True] + [ConnectionError("redis down")] * 100)
+    started = time.monotonic()
+
+    with keep_leases_alive(
+        [("market_workload:us", renew)], interval_seconds=0.5, ttl_seconds=0.12
+    ) as lease_lost:
+        assert lease_lost.wait(0.4)
+        elapsed = time.monotonic() - started
+        assert elapsed < 0.35
 
 
 def test_an_entry_renewal_error_prevents_the_body_from_starting():

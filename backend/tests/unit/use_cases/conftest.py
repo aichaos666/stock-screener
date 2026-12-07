@@ -225,6 +225,18 @@ class FakeScanResultRepository(ScanResultRepository):
     def count_by_scan_id(self, scan_id: str) -> int:
         return sum(1 for sid, _, _ in self._persisted_results if sid == scan_id)
 
+    def list_symbols_by_scan_id(self, scan_id: str) -> frozenset[str]:
+        return frozenset(
+            symbol.upper() for sid, symbol, _ in self._persisted_results if sid == scan_id
+        )
+
+    def count_passed_by_scan_id(self, scan_id: str) -> int:
+        return sum(
+            1
+            for sid, _, result in self._persisted_results
+            if sid == scan_id and result.get("passes_template")
+        )
+
     def list_rs_audits_by_scan_id(
         self,
         scan_id: str,
@@ -859,6 +871,10 @@ class FakeFeatureStoreRepository(FeatureStoreRepository):
         self.last_get_by_symbol_for_run_args: dict | None = None
         self.last_query_run_symbols_args: dict | None = None
         self.last_get_setup_payload_for_run_args: dict | None = None
+        self.planner_stats_refreshes: int = 0
+
+    def refresh_planner_stats(self) -> None:
+        self.planner_stats_refreshes += 1
 
     def upsert_snapshot_rows(self, run_id, rows) -> int:
         existing = {r.symbol: r for r in self._rows.get(run_id, [])}

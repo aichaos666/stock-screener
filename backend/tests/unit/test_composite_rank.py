@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from datetime import date, timedelta
+
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Query, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -17,7 +19,7 @@ from app.infra.query.feature_store_query import DetailsLevel
 from app.infra.query.sql_filter_compiler import apply_sql_sort
 from app.models.industry import IBDGroupPeerCache
 from app.models.scan_result import Scan, ScanResult
-from app.models.stock import StockFundamental
+from app.models.stock import StockFundamental, StockPrice
 from app.models.stock_universe import StockUniverse
 
 # (symbol, composite, minervini, canslim). IPO has only the IPO-uplifted
@@ -98,25 +100,132 @@ def test_peer_cache_top_symbol_is_the_best_fully_scored_row(session):
     assert (cache.top_symbol, cache.top_score) == ("BEST", 65.0)
 
 
-def test_chart_prewarm_warms_the_top_fully_scored_rows(session, monkeypatch):
+def test_rerunning_peer_metrics_replaces_the_scans_cached_groups(session):
+    from app.services.scan_execution import compute_industry_peer_metrics
+
+    session.add(
+        ScanResult(
+            scan_id="scan-1",
+            symbol="HW",
+            composite_score=50.0,
+            minervini_score=50.0,
+            ibd_industry_group="Hardware",
+        )
+    )
+    session.commit()
+    compute_industry_peer_metrics(session, "scan-1")
+
+    # The retry sees a changed scan: IPO is now fully scored and leads its
+    # group, and Hardware has no rows left.
+    session.query(ScanResult).filter_by(symbol="IPO").update({"minervini_score": 72.0})
+    session.query(ScanResult).filter_by(symbol="HW").delete()
+    session.commit()
+    compute_industry_peer_metrics(session, "scan-1")
+
+    assert [
+        (row.industry_group, row.total_stocks, row.top_symbol, row.top_score)
+        for row in session.query(IBDGroupPeerCache)
+    ] == [("Software", 4, "IPO", 72.0)]
+
+
+def test_peer_metrics_query_count_does_not_grow_with_the_group_count(session):
+    from app.services.scan_execution import compute_industry_peer_metrics
+
+    session.add(Scan(scan_id="scan-2", status="completed"))
+    session.add_all(
+        ScanResult(
+            scan_id="scan-2",
+            symbol=f"S{index}",
+            composite_score=50.0 + index,
+            minervini_score=50.0,
+            ibd_industry_group=f"Group {index}",
+        )
+        for index in range(5)
+    )
+    session.commit()
+    selects: list[str] = []
+
+    def record(_conn, _cursor, statement, *_rest):
+        if statement.lstrip().upper().startswith("SELECT"):
+            selects.append(statement)
+
+    def selects_for(scan_id: str) -> int:
+        selects.clear()
+        compute_industry_peer_metrics(session, scan_id)
+        return len(selects)
+
+    event.listen(session.get_bind(), "before_cursor_execute", record)
+    one_group, five_groups = selects_for("scan-1"), selects_for("scan-2")
+
+    assert one_group == five_groups
+    assert session.query(IBDGroupPeerCache).filter_by(scan_id="scan-2").count() == 5
+
+
+class _DictRedis:
+    def __init__(self):
+        self.values = {}
+
+    def get(self, key):
+        return self.values.get(key)
+
+    def setex(self, key, _ttl, value):
+        self.values[key] = value
+
+    def pipeline(self):
+        redis, keys, writes = self, [], {}
+
+        class _Pipeline:
+            def get(self, key):
+                keys.append(key)
+
+            def setex(self, key, _ttl, value):
+                writes[key] = value
+
+            def execute(self, raise_on_error=True):
+                redis.values.update(writes)
+                return [redis.values.get(key) for key in keys]
+
+        return _Pipeline()
+
+
+def test_chart_prewarm_hydrates_the_top_rows_from_the_database(
+    session, monkeypatch
+):
+    import app.services.price_cache_service as price_cache_module
     import app.tasks.cache_tasks as module
+    from app.services.bulk_data_fetcher import BulkDataFetcher
     from app.wiring import bootstrap
 
-    checked: list[str] = []
+    StockPrice.__table__.create(session.get_bind())
+    session.add_all(
+        StockPrice(
+            symbol=symbol, date=date.today() - timedelta(days=offset),
+            open=1.0, high=1.0, low=1.0, close=1.0, adj_close=1.0, volume=1,
+        )
+        for symbol, *_scores in ROWS
+        for offset in range(60)
+    )
+    session.query(Scan).filter(Scan.scan_id == "scan-1").update({"universe_market": "HK"})
+    session.commit()
 
-    class _PriceCache:
-        def get_cache_stats(self, symbol):
-            checked.append(symbol)
-            return {"redis_cached": True}
+    def provider_fetch(*_args, **_kwargs):
+        pytest.fail("the chart prewarm called a price provider")
 
+    redis = _DictRedis()
+    monkeypatch.setattr(BulkDataFetcher, "fetch_prices_in_batches", provider_fetch)
+    monkeypatch.setattr(price_cache_module, "get_bulk_redis_client", lambda: None)
+    price_cache = price_cache_module.PriceCacheService(
+        redis_client=redis, session_factory=sessionmaker(bind=session.get_bind())
+    )
+    monkeypatch.setattr(bootstrap, "get_price_cache", lambda: price_cache)
     monkeypatch.setattr(module, "SessionLocal", lambda: session)
-    monkeypatch.setattr(bootstrap, "get_price_cache", _PriceCache)
-    monkeypatch.setattr(module.prewarm_chart_cache_for_scan, "update_state", lambda **_kw: None)
 
-    result = module.prewarm_chart_cache_for_scan.run("scan-1", top_n=2)
+    module.prewarm_chart_cache_for_scan.run("scan-1", top_n=2)
 
-    assert checked == ["BEST", "CANSLIM"]
-    assert result["already_cached"] == 2
+    assert sorted(key for key in redis.values if key.endswith(":recent")) == [
+        "price:BEST:recent",
+        "price:CANSLIM:recent",
+    ]
 
 
 def _tier(table: str) -> str:

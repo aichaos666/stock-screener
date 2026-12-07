@@ -6,9 +6,10 @@ snapshot:
   2. Start a feature run (status=RUNNING)
   3. Resolve universe of active symbols and save snapshot
   4. Submit each chunk to the batch runner; while it computes, collect the
-     previous chunk and upsert its feature rows (checkpoint) and report
-     progress; cancellation is checked before the first chunk and after each
-     upserted chunk except the last, dropping a chunk already submitted
+     previous chunk, set its rows' industry group fields, upsert the rows
+     (checkpoint) and report progress; cancellation is checked before the
+     first chunk and after each upserted chunk except the last, dropping a
+     chunk already submitted
   5. Mark run COMPLETED with stats
   6. Delegate DQ evaluation and publish/quarantine to PublishFeatureRunUseCase
   7. Emit completion ProgressEvent
@@ -45,6 +46,7 @@ from app.domain.scanning.materialization import (
 )
 from app.domain.scanning.models import ProgressEvent
 from app.domain.scanning.opportunity_state.model import OPPORTUNITY_PROJECTION_KEYS
+from app.domain.scanning.opportunity_summary import OpportunityStateSummaryAccumulator
 from app.domain.scanning.ports import (
     CancellationToken,
     MarketRsReader,
@@ -231,6 +233,7 @@ class BuildDailySnapshotCommand:
     bootstrap_coverage_report: dict | None = None
     publish_pointer_key: str = "latest_published"
     market: str = "US"
+    skip_group_metadata_enrichment: bool = False
 
     # DQ thresholds (overridable per-invocation)
     dq_thresholds: DQThresholds = field(default_factory=DQThresholds)
@@ -264,6 +267,9 @@ class BuildDailySnapshotResult:
     row_count: int
     duration_seconds: float
     failure_diagnostics: dict[str, object] = field(default_factory=dict)
+    # Enrichment stats when rows were written with their group fields;
+    # None leaves the run to post-publish enrichment.
+    group_metadata: dict[str, object] | None = None
 
 
 @dataclass
@@ -335,6 +341,30 @@ class MarketCalendarPort(Protocol):
 BootstrapCoverageEvaluator = Callable[..., Mapping[str, object]]
 
 
+class SnapshotGroupMetadata(Protocol):
+    def apply(
+        self,
+        symbol: str,
+        details: Mapping[str, object] | None,
+    ) -> dict | None:
+        """``details`` with the row's group fields, or None when unchanged."""
+        ...
+
+    def stats(self) -> dict[str, object]:
+        ...
+
+
+class SnapshotGroupMetadataLoader(Protocol):
+    def load_for_snapshot(
+        self,
+        *,
+        feature_run_id: int,
+        ranking_date: date,
+    ) -> SnapshotGroupMetadata | None:
+        """None while the run's group ranks cannot be read yet."""
+        ...
+
+
 # ── Use Case ─────────────────────────────────────────────────────────────
 
 
@@ -355,6 +385,7 @@ class BuildDailyFeatureSnapshotUseCase:
         scan_batch_runner_factory: StockScanBatchRunnerFactory = (
             serial_stock_scan_batch_runner
         ),
+        group_metadata_loader: SnapshotGroupMetadataLoader | None = None,
     ) -> None:
         self._scanner = scanner
         self._data_provider = data_provider
@@ -362,6 +393,7 @@ class BuildDailyFeatureSnapshotUseCase:
         self._market_rs_reader = market_rs_reader
         self._bootstrap_coverage_evaluator = bootstrap_coverage_evaluator
         self._scan_batch_runner_factory = scan_batch_runner_factory
+        self._group_metadata_loader = group_metadata_loader
 
     def execute(
         self,
@@ -600,6 +632,7 @@ class BuildDailyFeatureSnapshotUseCase:
         start_time = time.monotonic()
         in_process_runner = SerialStockScanBatchRunner(self._scanner)
         failure_diagnostics = FailureDiagnosticsCollector()
+        opportunity_summary_accumulator = OpportunityStateSummaryAccumulator()
         effective_chunk_size = (
             cmd.static_chunk_size
             if cmd.require_bulk_prefetch and cmd.static_chunk_size is not None
@@ -613,6 +646,19 @@ class BuildDailyFeatureSnapshotUseCase:
         # ── 2. Save universe snapshot ───────────────────────────
         uow.feature_store.save_run_universe_symbols(run_id, symbols)
         uow.commit()
+
+        # Group ranks for the date are stored before the snapshot runs, so
+        # rows are inserted with their group fields instead of rewritten
+        # after publication.
+        group_metadata = (
+            self._group_metadata_loader.load_for_snapshot(
+                feature_run_id=run_id,
+                ranking_date=cmd.as_of_date,
+            )
+            if self._group_metadata_loader is not None
+            and not cmd.skip_group_metadata_enrichment
+            else None
+        )
 
         # ── 3. Scan symbols in chunks ───────────────────────────
         merged_requirements = None
@@ -739,6 +785,10 @@ class BuildDailyFeatureSnapshotUseCase:
                     (None, False, None),
                 )
                 if row is not None:
+                    if group_metadata is not None:
+                        details = group_metadata.apply(row.symbol, row.details)
+                        if details is not None:
+                            row = replace(row, details=details)
                     chunk_rows.append(row)
                     if passed:
                         progress_state.passed_symbols += 1
@@ -752,6 +802,8 @@ class BuildDailyFeatureSnapshotUseCase:
                 _assert_chunk_opportunity_projections(chunk_rows)
                 uow.feature_store.upsert_snapshot_rows(run_id, chunk_rows)
             uow.commit()
+            for row in chunk_rows:
+                opportunity_summary_accumulator.record(row.symbol, row.details)
 
             elapsed = time.monotonic() - start_time
             throughput = (
@@ -784,6 +836,7 @@ class BuildDailyFeatureSnapshotUseCase:
                 failed_symbols=progress_state.failed_symbols,
                 duration_seconds=round(duration, 2),
                 passed_symbols=progress_state.passed_symbols,
+                opportunity_state_summary=opportunity_summary_accumulator.build(),
             )
             uow.feature_runs.mark_completed(
                 run_id, stats, warnings=("Cancelled by user",)
@@ -909,6 +962,7 @@ class BuildDailyFeatureSnapshotUseCase:
             failed_symbols=progress_state.failed_symbols,
             duration_seconds=round(duration, 2),
             passed_symbols=progress_state.passed_symbols,
+            opportunity_state_summary=opportunity_summary_accumulator.build(),
         )
         uow.feature_runs.mark_completed(run_id, stats)
         uow.commit()
@@ -951,6 +1005,9 @@ class BuildDailyFeatureSnapshotUseCase:
             row_count=actual_count,
             duration_seconds=round(duration, 2),
             failure_diagnostics=failure_diagnostics.to_dict(),
+            group_metadata=(
+                group_metadata.stats() if group_metadata is not None else None
+            ),
         )
 
 

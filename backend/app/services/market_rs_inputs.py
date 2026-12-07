@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import math
+from bisect import bisect_left
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Protocol
 
-from sqlalchemy import func
+from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 
 from app.domain.relative_strength import HORIZON_SESSIONS
@@ -17,7 +20,10 @@ from app.services.benchmark_registry_service import (
     BenchmarkRegistryService,
     benchmark_registry,
 )
-from app.services.market_calendar_service import MarketCalendarService
+from app.services.market_calendar_service import (
+    CalendarCoverageExpired,
+    MarketCalendarService,
+)
 from app.services.market_rs_result_contract import (
     MARKET_RS_REASON_BENCHMARK_ADJUSTED_ANCHOR_MISSING,
     MARKET_RS_REASON_CURRENT_ADJUSTED_PRICE_COVERAGE_BELOW_THRESHOLD,
@@ -36,6 +42,9 @@ EMPTY_UNIVERSE_HASH = hashlib.sha256(b"").hexdigest()
 # are at most this share of the universe (US: about 3% on 2026-10-02, #478).
 MAX_DORMANT_COVERAGE_SHARE = 0.05
 HISTORY_GAP_SAMPLE_LIMIT = 20
+# Sessions whose anchors one panel query covers: ~185 distinct anchor dates
+# per chunk, balancing anchor overlap against bounded per-chunk RAM.
+PRICE_PANEL_CHUNK_SESSIONS = 30
 
 
 @dataclass(frozen=True)
@@ -92,6 +101,301 @@ class MarketCalendarForRsInputs(Protocol):
         ...
 
 
+_PG_ROW_TOKEN_EXPR = (
+    "symbol || '|' || (date - DATE '1970-01-01')::text || '|' || "
+    "encode(float8send(adj_close::double precision), 'hex')"
+)
+_PG_VALID_PRICE_WHERE = (
+    "symbol = ANY(:syms) AND date = ANY(:dates) "
+    "AND adj_close IS NOT NULL AND adj_close > 0 AND adj_close - adj_close = 0"
+)
+_PG_SELECT_VALID_PRICES_SQL = text(
+    f"SELECT symbol, date, adj_close FROM stock_prices WHERE {_PG_VALID_PRICE_WHERE}"
+)
+_PG_SELECT_VALID_PRICES_WITH_HASHES_SQL = text(
+    "SELECT symbol, date, adj_close, "
+    f"hashtextextended({_PG_ROW_TOKEN_EXPR}, 0) AS h0, "
+    f"hashtextextended({_PG_ROW_TOKEN_EXPR}, 1) AS h1 "
+    f"FROM stock_prices WHERE {_PG_VALID_PRICE_WHERE}"
+)
+_PG_REVALIDATE_SLICE_SQL = text(
+    "/* panel_revalidate */ "
+    "SELECT COUNT(*), "
+    f"COALESCE(BIT_XOR(hashtextextended({_PG_ROW_TOKEN_EXPR}, 0)), 0), "
+    f"COALESCE(BIT_XOR(hashtextextended({_PG_ROW_TOKEN_EXPR}, 1)), 0) "
+    f"FROM stock_prices WHERE {_PG_VALID_PRICE_WHERE}"
+)
+
+
+def _is_postgresql(db: Session) -> bool:
+    try:
+        bind = db.get_bind(mapper=StockPrice)
+    except Exception:
+        bind = db.bind
+    return bind is not None and bind.dialect.name == "postgresql"
+
+
+def _valid_adjusted_prices(
+    db: Session,
+    symbols: Iterable[str],
+    dates: Iterable[date],
+) -> dict[tuple[str, date], float]:
+    symbol_list = list(dict.fromkeys(symbols))
+    date_list = list(dict.fromkeys(dates))
+    if not symbol_list or not date_list:
+        return {}
+    if _is_postgresql(db):
+        rows = db.execute(
+            _PG_SELECT_VALID_PRICES_SQL,
+            {"syms": symbol_list, "dates": date_list},
+        ).fetchall()
+        return {(row[0], row[1]): float(row[2]) for row in rows}
+    rows = (
+        db.query(StockPrice.symbol, StockPrice.date, StockPrice.adj_close)
+        .filter(StockPrice.symbol.in_(tuple(symbol_list)), StockPrice.date.in_(tuple(date_list)))
+        .all()
+    )
+    return {
+        (row.symbol, row.date): float(row.adj_close)
+        for row in rows
+        if is_valid_adjusted_price(row.adj_close)
+    }
+
+
+def _valid_adjusted_prices_with_pg_hashes(
+    db: Session,
+    symbols: Iterable[str],
+    dates: Iterable[date],
+) -> list[tuple[str, date, float, int, int]]:
+    symbol_list = list(dict.fromkeys(symbols))
+    date_list = list(dict.fromkeys(dates))
+    if not symbol_list or not date_list:
+        return []
+    rows = db.execute(
+        _PG_SELECT_VALID_PRICES_WITH_HASHES_SQL,
+        {"syms": symbol_list, "dates": date_list},
+    ).fetchall()
+    return [
+        (row[0], row[1], float(row[2]), int(row[3]), int(row[4]))
+        for row in rows
+    ]
+
+
+def _postgresql_slice_fingerprint_matches(
+    db: Session,
+    symbols: Iterable[str],
+    dates: Iterable[date],
+    *,
+    expected_count: int,
+    expected_xor0: int,
+    expected_xor1: int,
+) -> bool:
+    """Zero-sort 128-bit BIT_XOR(hashtextextended) slice verification on PostgreSQL."""
+    symbol_list = list(dict.fromkeys(symbols))
+    date_list = list(dict.fromkeys(dates))
+    if not symbol_list or not date_list:
+        return expected_count == 0 and expected_xor0 == 0 and expected_xor1 == 0
+    row = db.execute(
+        _PG_REVALIDATE_SLICE_SQL,
+        {"syms": symbol_list, "dates": date_list},
+    ).one()
+    return (int(row[0]), int(row[1]), int(row[2])) == (
+        expected_count,
+        expected_xor0,
+        expected_xor1,
+    )
+
+
+def _valid_adjusted_prices_match_db(
+    db: Session,
+    symbols: Iterable[str],
+    dates: Iterable[date],
+    cached_slice: dict[tuple[str, date], float],
+) -> bool:
+    """Exact cross-transaction check of valid adjusted closes for a panel slice (SQLite/fallback)."""
+    symbol_tuple = tuple(dict.fromkeys(symbols))
+    date_tuple = tuple(dict.fromkeys(dates))
+    if not symbol_tuple or not date_tuple:
+        return not cached_slice
+    filters = (
+        StockPrice.symbol.in_(symbol_tuple),
+        StockPrice.date.in_(date_tuple),
+        StockPrice.adj_close.isnot(None),
+        StockPrice.adj_close > 0,
+        StockPrice.adj_close - StockPrice.adj_close == 0,
+    )
+    db_rows = (
+        db.query(StockPrice.symbol, StockPrice.date, StockPrice.adj_close)
+        .prefix_with("/* panel_revalidate */")
+        .filter(*filters)
+        .all()
+    )
+    db_map = {
+        (row.symbol, row.date): float(row.adj_close)
+        for row in db_rows
+        if is_valid_adjusted_price(row.adj_close)
+    }
+    return db_map == cached_slice
+
+
+class MarketRsPricePanel:
+    """Valid adjusted closes for the session anchors of a run of dates.
+
+    One query covers the anchors of a chunk of upcoming sessions, so a
+    multi-date backfill stops querying every symbol per date. Each call
+    still returns only the requested symbols and anchor dates, and revalidates
+    cached slices against an exact 1-row database fingerprint (zero-sort
+    128-bit ``BIT_XOR(hashtextextended)`` on PostgreSQL, exact row check on
+    SQLite; safe under PostgreSQL READ COMMITTED even within one transaction).
+    """
+
+    def __init__(
+        self,
+        *,
+        market: str,
+        sessions: Iterable[date],
+        market_calendar: MarketCalendarForRsInputs,
+        chunk_sessions: int = PRICE_PANEL_CHUNK_SESSIONS,
+    ) -> None:
+        self._market = market
+        self._sessions = tuple(sorted(sessions))
+        self._market_calendar = market_calendar
+        self._chunk_sessions = chunk_sessions
+        self._pg_mode: bool | None = None
+        self._dates: frozenset[date] = frozenset()
+        self._symbols: set[str] = set()
+        self._by_date: dict[date, dict[str, float]] = {}
+        self._hashes_by_date: dict[date, dict[str, tuple[int, int]]] = {}
+        self._full_date_fp: dict[date, list[int]] = {}
+
+    def _reset_cache(self) -> None:
+        self._dates = frozenset()
+        self._symbols = set()
+        self._by_date = {}
+        self._hashes_by_date = {}
+        self._full_date_fp = {}
+
+    def _slice_matches_db(
+        self,
+        db: Session,
+        loaded_symbols: tuple[str, ...],
+        anchor_dates: set[date],
+    ) -> bool:
+        if self._pg_mode:
+            exp_count = 0
+            exp_x0 = 0
+            exp_x1 = 0
+            if len(loaded_symbols) == len(self._symbols):
+                for anchor in anchor_dates:
+                    fp = self._full_date_fp.get(anchor)
+                    if fp is not None:
+                        exp_count += fp[0]
+                        exp_x0 ^= fp[1]
+                        exp_x1 ^= fp[2]
+            else:
+                for anchor in anchor_dates:
+                    hashes = self._hashes_by_date.get(anchor)
+                    if not hashes:
+                        continue
+                    for symbol in loaded_symbols:
+                        pair = hashes.get(symbol)
+                        if pair is not None:
+                            exp_count += 1
+                            exp_x0 ^= pair[0]
+                            exp_x1 ^= pair[1]
+            return _postgresql_slice_fingerprint_matches(
+                db,
+                loaded_symbols,
+                anchor_dates,
+                expected_count=exp_count,
+                expected_xor0=exp_x0,
+                expected_xor1=exp_x1,
+            )
+
+        cached_slice: dict[tuple[str, date], float] = {}
+        for anchor in anchor_dates:
+            day_prices = self._by_date.get(anchor)
+            if not day_prices:
+                continue
+            for symbol in loaded_symbols:
+                price = day_prices.get(symbol)
+                if price is not None:
+                    cached_slice[(symbol, anchor)] = price
+        return _valid_adjusted_prices_match_db(db, loaded_symbols, anchor_dates, cached_slice)
+
+    def prices(
+        self,
+        db: Session,
+        symbols: tuple[str, ...],
+        anchor_dates: set[date],
+    ) -> dict[tuple[str, date], float]:
+        unique_symbols = tuple(dict.fromkeys(symbols))
+        if not unique_symbols or not anchor_dates:
+            return {}
+        is_pg = _is_postgresql(db)
+        if self._pg_mode is not None and self._pg_mode != is_pg:
+            self._reset_cache()
+        self._pg_mode = is_pg
+
+        if anchor_dates <= self._dates and self._symbols:
+            loaded_symbols = tuple(symbol for symbol in unique_symbols if symbol in self._symbols)
+            if loaded_symbols and not self._slice_matches_db(db, loaded_symbols, anchor_dates):
+                self._reset_cache()
+        if not anchor_dates <= self._dates:
+            self._reset_cache()
+            self._dates = frozenset(anchor_dates) | self._chunk_anchor_dates(
+                max(anchor_dates)
+            )
+        unloaded = [symbol for symbol in unique_symbols if symbol not in self._symbols]
+        if unloaded:
+            if self._pg_mode:
+                for symbol, anchor, adj, h0, h1 in _valid_adjusted_prices_with_pg_hashes(
+                    db, unloaded, self._dates
+                ):
+                    self._by_date.setdefault(anchor, {})[symbol] = adj
+                    self._hashes_by_date.setdefault(anchor, {})[symbol] = (h0, h1)
+                    fp = self._full_date_fp.get(anchor)
+                    if fp is None:
+                        self._full_date_fp[anchor] = [1, h0, h1]
+                    else:
+                        fp[0] += 1
+                        fp[1] ^= h0
+                        fp[2] ^= h1
+            else:
+                for (symbol, anchor), adj in _valid_adjusted_prices(
+                    db, unloaded, self._dates
+                ).items():
+                    self._by_date.setdefault(anchor, {})[symbol] = adj
+            self._symbols.update(unloaded)
+        result: dict[tuple[str, date], float] = {}
+        for anchor in anchor_dates:
+            day_prices = self._by_date.get(anchor)
+            if not day_prices:
+                continue
+            for symbol in unique_symbols:
+                price = day_prices.get(symbol)
+                if price is not None:
+                    result[(symbol, anchor)] = price
+        return result
+
+    def _chunk_anchor_dates(self, current_date: date) -> frozenset[date]:
+        start = bisect_left(self._sessions, current_date)
+        dates: set[date] = set()
+        for session in self._sessions[start : start + self._chunk_sessions]:
+            # A session the calendar cannot anchor fails in its own load;
+            # it only leaves this prefetch.
+            try:
+                anchors = self._market_calendar.session_anchors(
+                    self._market,
+                    session,
+                    offsets=tuple(HORIZON_SESSIONS.values()),
+                )
+            except (ValueError, CalendarCoverageExpired):
+                continue
+            dates.update(anchors.values())
+        return frozenset(dates)
+
+
 class MarketRsInputLoader:
     def __init__(
         self,
@@ -116,6 +420,7 @@ class MarketRsInputLoader:
         *,
         market: str,
         as_of_date: date,
+        price_panel: MarketRsPricePanel | None = None,
     ) -> MarketRsInputs:
         normalized = self._benchmark_registry.normalize_market(market)
         benchmark_candidates = tuple(
@@ -159,22 +464,11 @@ class MarketRsInputLoader:
         query_symbols = tuple(
             dict.fromkeys((*universe.symbols, *benchmark_candidates))
         )
-        rows = (
-            db.query(
-                StockPrice.symbol,
-                StockPrice.date,
-                StockPrice.adj_close,
-            )
-            .filter(
-                StockPrice.symbol.in_(query_symbols),
-                StockPrice.date.in_(anchor_dates),
-            )
-            .all()
+        prices = (
+            price_panel.prices(db, query_symbols, anchor_dates)
+            if price_panel is not None
+            else _valid_adjusted_prices(db, query_symbols, anchor_dates)
         )
-        prices: dict[tuple[str, date], float] = {}
-        for row in rows:
-            if is_valid_adjusted_price(row.adj_close):
-                prices[(row.symbol, row.date)] = float(row.adj_close)
 
         benchmark_symbol = next(
             (
@@ -230,18 +524,12 @@ class MarketRsInputLoader:
         # codes); it leaves too, under its own share cap in case it is a
         # failed fetch.
         week_ago = anchors[HORIZON_SESSIONS["1w"]]
-        recent_dates = {current_date, anchors[HORIZON_SESSIONS["1d"]], week_ago}
         missing_current = [
             symbol for symbol in universe.symbols if (symbol, current_date) not in prices
         ]
-        candidates = [
-            symbol
-            for symbol in missing_current
-            if not any((symbol, recent) in prices for recent in recent_dates)
-            and any((symbol, anchor) in prices for anchor in anchor_dates)
-        ]
-        # The anchors are sampled dates: confirm each candidate's latest valid
-        # price is older than a week, so a short halt or gap still counts.
+        # The anchors are sampled dates, so judge each missing symbol by its
+        # latest valid price: a history can end before the oldest anchor or
+        # between two anchors, and a short halt or gap still counts.
         latest_by_symbol = (
             dict(
                 db.query(StockPrice.symbol, func.max(StockPrice.date))
@@ -250,6 +538,7 @@ class MarketRsInputLoader:
                     StockPrice.date <= current_date,
                     StockPrice.adj_close.isnot(None),
                     StockPrice.adj_close > 0,
+                    StockPrice.adj_close < float("inf"),
                 )
                 .group_by(StockPrice.symbol)
                 .all()
@@ -259,7 +548,7 @@ class MarketRsInputLoader:
         )
         dormant = {
             symbol
-            for symbol in candidates
+            for symbol in missing_current
             if latest_by_symbol.get(symbol) is not None
             and latest_by_symbol[symbol] < week_ago
         }

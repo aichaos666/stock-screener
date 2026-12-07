@@ -7,7 +7,6 @@ monthly/quarterly performance indicators.
 """
 
 import logging
-import math
 from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 
@@ -20,6 +19,7 @@ from .breadth.engine import BreadthEngine
 from .breadth.formulas import (
     BREADTH_FEATURE_WARMUP_SESSIONS,
     prices_for_feature_window,
+    usable_target_sessions,
     validate_price_frame,
 )
 from .breadth.market_policy import get_breadth_market_policy
@@ -112,9 +112,11 @@ class BreadthCalculatorService:
             execution-policy metadata at their serialization boundary.
         """
         if calculation_date is None:
-            from ..utils.market_hours import get_eastern_now
+            from ..wiring.bootstrap import get_market_calendar_service
 
-            calculation_date = get_eastern_now().date()
+            calculation_date = (
+                get_market_calendar_service().market_now(self.market).date()
+            )
 
         logger.info("Calculating breadth indicators for %s", calculation_date)
         snapshot = build_breadth_universe_snapshots(
@@ -161,7 +163,7 @@ class BreadthCalculatorService:
                 except ValueError:
                     outcomes.record_error()
                     continue
-                if not self._has_usable_target_session(history, calculation_date):
+                if calculation_date not in usable_target_sessions(history):
                     outcomes.record_insufficient()
                     continue
                 usable[symbol] = history
@@ -219,24 +221,6 @@ class BreadthCalculatorService:
                 else None
             ),
         )
-
-    @staticmethod
-    def _has_usable_target_session(
-        history: pd.DataFrame,
-        calculation_date: date,
-    ) -> bool:
-        positions = [
-            position
-            for position, value in enumerate(history.index)
-            if pd.Timestamp(value).date() == calculation_date
-        ]
-        if not positions:
-            return False
-        try:
-            value = float(history["Adj Close"].iloc[positions[-1]])
-        except (TypeError, ValueError):
-            return False
-        return math.isfinite(value) and value > 0
 
     def _history_period_for_dates(
         self,
@@ -528,7 +512,7 @@ class BreadthCalculatorService:
         Find missing trading dates in the market_breadth table.
 
         Checks the lookback window for weekdays (excluding holidays)
-        that don't have breadth records.
+        that don't have breadth records at the current calculation revision.
 
         Args:
             lookback_days: Number of days to look back for gaps
@@ -536,20 +520,22 @@ class BreadthCalculatorService:
         Returns:
             List of missing trading dates (oldest first)
         """
-        from sqlalchemy import func
-
         from ..wiring.bootstrap import get_market_calendar_service
 
         calendar_service = get_market_calendar_service()
         window_end = end_date or calendar_service.market_now(self.market).date()
         start_date = window_end - timedelta(days=lookback_days)
 
-        # Get all dates that have breadth data for this market
+        # Rows from an older calculation revision are missing: readers skip
+        # them, and recalculating the date upgrades the row in place.
         existing_dates = (
-            self.db.query(func.distinct(MarketBreadth.date))
+            self.db.query(MarketBreadth.date)
+            .distinct()
             .filter(
                 MarketBreadth.date >= start_date,
                 MarketBreadth.market == self.market,
+                MarketBreadth.calculation_revision
+                == CURRENT_BREADTH_CALCULATION_REVISION,
             )
             .all()
         )
